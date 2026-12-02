@@ -24,17 +24,34 @@ final class DictationRecorder {
 
     // MARK: - Services
 
-    /// Built fresh by every `start()` and released by `teardown()` — see `start()`.
+    /// Built fresh by every `start()` and released by `teardown()` — see
+    /// `startEngine()`. Also rebuilt mid-recording when the input hardware
+    /// changes format — see `handleConfigurationChange(generation:)`.
     private var engine: AVAudioEngine?
+    /// Watches `engine` for hardware format changes; lives and dies with it.
+    private var configurationObserver: NSObjectProtocol?
     private let sink = SampleSink()
     private var converter: AVAudioConverter?
     private var meterTask: Task<Void, Never>?
+    /// When the current recording started, to tell a dead microphone apart
+    /// from a tap that was simply too quick.
+    private var startedAt: ContinuousClock.Instant?
+    /// Engine rebuilds so far in the current recording.
+    private var engineRestarts = 0
+    /// Bumped for every engine built, so a configuration-change notification
+    /// queued for an engine that has since been replaced is recognised as stale.
+    private var engineGeneration = 0
 
     /// Invoked on the main actor whenever the level or elapsed time changes, so
     /// the HUD can redraw without the recorder having to be an ObservableObject.
     var onMeterUpdate: (@MainActor (Float, TimeInterval) -> Void)?
     /// Fired when the max-duration ceiling stops an unattended recording.
     var onDurationLimitReached: (@MainActor () -> Void)?
+    /// Fired when capture stops mid-recording because the engine could not be
+    /// rebuilt after an input change (the headset disconnected, or it keeps
+    /// switching format). The recording stays open and keeps what it captured,
+    /// so `finish()` still returns it.
+    var onCaptureInterrupted: (@MainActor (DictationError) -> Void)?
 
     private let logger = Logger(subsystem: "com.soundsright.desktop", category: "DictationRecorder")
 
@@ -65,19 +82,69 @@ final class DictationRecorder {
     func start() throws {
         guard !isRecording else { return }
 
-        // Asked of CoreAudio directly: the engine's input format is not a
-        // reliable signal on its own, and a Mac mini or Mac Studio with nothing
-        // plugged in has no input device at all.
-        guard Self.hasDefaultInputDevice else {
-            throw DictationError.noAudioInput
-        }
-
         // Capacity is claimed here, on the main actor, rather than left to grow
         // under the tap: reallocating means a malloc and a copy of everything
         // captured so far, on a real-time thread that must not block.
         sink.reset(reservingSamples: Int(
             AppConstants.dictationSampleRate * AppConstants.dictationCaptureReserveDuration
         ))
+        engineRestarts = 0
+
+        try startEngine()
+
+        isRecording = true
+        startedAt = .now
+        startMetering()
+    }
+
+    /// Stops capture and returns the clip. A short tail is captured first so the
+    /// final syllable — released at the same moment as the hotkey — survives.
+    ///
+    /// Throws `noAudioCaptured` when the engine ran long enough that silence
+    /// from the device itself is the only explanation for an empty clip; a
+    /// quicker stop falls through and is rejected downstream as too short.
+    func finish() async throws -> DictationAudio {
+        guard isRecording else {
+            return DictationAudio(samples: [], sampleRate: AppConstants.dictationSampleRate)
+        }
+
+        try? await Task.sleep(nanoseconds: UInt64(AppConstants.dictationStopTailDuration * 1_000_000_000))
+        let ranFor = startedAt.map { $0.duration(to: .now) } ?? .zero
+        teardown()
+
+        let audio = DictationAudio(
+            samples: sink.drain(),
+            sampleRate: AppConstants.dictationSampleRate
+        )
+        logger.info("Dictation recording finished: \(String(format: "%.2f", audio.duration), privacy: .public)s")
+
+        if audio.samples.isEmpty, ranFor >= .seconds(AppConstants.dictationNoAudioTimeout) {
+            logger.error("Input delivered no audio in \(ranFor, privacy: .public) of recording")
+            throw DictationError.noAudioCaptured
+        }
+        return audio
+    }
+
+    /// Stops capture and throws the audio away (Esc, or a failed activation).
+    func cancel() {
+        guard isRecording else { return }
+        teardown()
+        sink.reset()
+        logger.info("Dictation recording cancelled")
+    }
+
+    // MARK: - Engine
+
+    /// Builds an engine on the current default input, taps it into the sink and
+    /// starts it. Shared by `start()` and the mid-recording rebuild, so both go
+    /// through the same device checks.
+    private func startEngine() throws {
+        // Asked of CoreAudio directly: the engine's input format is not a
+        // reliable signal on its own, and a Mac mini or Mac Studio with nothing
+        // plugged in has no input device at all.
+        guard Self.hasDefaultInputDevice else {
+            throw DictationError.noAudioInput
+        }
 
         // A fresh engine per recording: an AVAudioEngine's input node binds to
         // the default input device the first time it is touched and keeps that
@@ -105,7 +172,6 @@ final class DictationRecorder {
         guard let converter = AVAudioConverter(from: inputFormat, to: targetFormat) else {
             throw DictationError.recordingFailed("Could not convert the microphone format to 16 kHz mono.")
         }
-        self.converter = converter
 
         let sink = self.sink
         let maxSamples = Int(AppConstants.dictationMaxDuration * AppConstants.dictationSampleRate)
@@ -118,58 +184,89 @@ final class DictationRecorder {
             sink.append(converted, limit: maxSamples)
         }
 
+        // Registered before `start()`, because a Bluetooth headset changes
+        // format within milliseconds of its microphone opening. The handler is
+        // deferred to its own main-actor job rather than run inline, so it can
+        // never re-enter `startEngine()` while this call is still in progress.
+        engineGeneration += 1
+        let generation = engineGeneration
+        let observer = NotificationCenter.default.addObserver(
+            forName: .AVAudioEngineConfigurationChange,
+            object: engine,
+            queue: nil
+        ) { [weak self] _ in
+            Task { @MainActor in
+                self?.handleConfigurationChange(generation: generation)
+            }
+        }
+
         engine.prepare()
         do {
             try engine.start()
         } catch {
+            NotificationCenter.default.removeObserver(observer)
             inputNode.removeTap(onBus: 0)
-            self.converter = nil
             throw DictationError.recordingFailed(error.localizedDescription)
         }
 
         self.engine = engine
-        isRecording = true
-        startMetering()
-        logger.info("Dictation recording started at \(inputFormat.sampleRate, privacy: .public) Hz input")
+        self.converter = converter
+        configurationObserver = observer
+        logger.info("""
+        Dictation capture started at \(inputFormat.sampleRate, privacy: .public) Hz, \
+        \(inputFormat.channelCount, privacy: .public) ch input
+        """)
     }
 
-    /// Stops capture and returns the clip. A short tail is captured first so the
-    /// final syllable — released at the same moment as the hotkey — survives.
-    func finish() async -> DictationAudio {
-        guard isRecording else {
-            return DictationAudio(samples: [], sampleRate: AppConstants.dictationSampleRate)
+    /// An `AVAudioEngine` stops itself when its input hardware changes sample
+    /// rate or channel count, and never restarts on its own. A Bluetooth headset
+    /// does exactly that on every recording: opening its microphone switches it
+    /// from A2DP (44.1 kHz stereo) to the hands-free profile (16 kHz mono) about
+    /// 10 ms after `start()`. Left alone, the tap never fires and every clip
+    /// comes back empty, so the engine is rebuilt on the new format and the
+    /// samples captured so far are kept.
+    private func handleConfigurationChange(generation: Int) {
+        // A notification queued before a rebuild or teardown belongs to an
+        // engine that is already gone.
+        guard isRecording, engine != nil, generation == engineGeneration else { return }
+        stopEngine()
+
+        guard engineRestarts < AppConstants.dictationMaxEngineRestarts else {
+            logger.error("Audio input kept changing format — gave up after \(self.engineRestarts, privacy: .public) restarts")
+            onCaptureInterrupted?(.recordingFailed("The microphone kept changing format."))
+            return
         }
+        engineRestarts += 1
 
-        try? await Task.sleep(nanoseconds: UInt64(AppConstants.dictationStopTailDuration * 1_000_000_000))
-        teardown()
-
-        let audio = DictationAudio(
-            samples: sink.drain(),
-            sampleRate: AppConstants.dictationSampleRate
-        )
-        logger.info("Dictation recording finished: \(String(format: "%.2f", audio.duration), privacy: .public)s")
-        return audio
+        do {
+            try startEngine()
+            logger.info("Audio input changed format — capture restarted (\(self.engineRestarts, privacy: .public))")
+        } catch {
+            logger.error("Capture could not restart after an input change: \(error.localizedDescription, privacy: .public)")
+            onCaptureInterrupted?(error as? DictationError ?? .recordingFailed(error.localizedDescription))
+        }
     }
 
-    /// Stops capture and throws the audio away (Esc, or a failed activation).
-    func cancel() {
-        guard isRecording else { return }
-        teardown()
-        sink.reset()
-        logger.info("Dictation recording cancelled")
+    private func stopEngine() {
+        if let configurationObserver {
+            NotificationCenter.default.removeObserver(configurationObserver)
+            self.configurationObserver = nil
+        }
+        engine?.inputNode.removeTap(onBus: 0)
+        engine?.stop()
+        engine = nil
+        converter = nil
     }
 
     // MARK: - Helpers
 
     private func teardown() {
         isRecording = false
+        startedAt = nil
         meterTask?.cancel()
         meterTask = nil
         level = 0
-        engine?.inputNode.removeTap(onBus: 0)
-        engine?.stop()
-        engine = nil
-        converter = nil
+        stopEngine()
     }
 
     /// Whether macOS currently has an input device to record from.

@@ -241,6 +241,8 @@ enum DictationError: LocalizedError, Equatable {
     case microphonePermissionDenied
     case speechPermissionDenied
     case noAudioInput
+    /// The engine ran, but the microphone never delivered a buffer.
+    case noAudioCaptured
     case recordingFailed(String)
     case tooShort
     case silent
@@ -256,6 +258,8 @@ enum DictationError: LocalizedError, Equatable {
             return "Speech recognition access is required for the macOS built-in engine."
         case .noAudioInput:
             return "No microphone is available."
+        case .noAudioCaptured:
+            return "The microphone delivered no audio."
         case .recordingFailed(let reason):
             return reason
         case .tooShort:
@@ -281,6 +285,8 @@ enum DictationError: LocalizedError, Equatable {
             return "Speech recognition access needed — enable it in System Settings → Privacy & Security"
         case .noAudioInput:
             return "No microphone found — connect one and try again"
+        case .noAudioCaptured:
+            return "The microphone sent no audio — check the input in System Settings → Sound"
         case .recordingFailed(let reason):
             return "Recording failed — \(reason)"
         case .tooShort:

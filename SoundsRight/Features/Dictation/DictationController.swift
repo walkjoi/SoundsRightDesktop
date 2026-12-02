@@ -93,6 +93,9 @@ final class DictationController: ObservableObject {
             self.showToast?("Reached the \(Int(AppConstants.dictationMaxDuration / 60))-minute limit — transcribing", .info)
             self.stopAndTranscribe()
         }
+        recorder.onCaptureInterrupted = { [weak self] error in
+            self?.handleCaptureInterrupted(error)
+        }
 
         await manager.setModelStatusHandler { [weak self] status in
             self?.modelStatus = status
@@ -263,7 +266,14 @@ final class DictationController: ObservableObject {
         transcriptionTask = Task { @MainActor [weak self] in
             guard let self else { return }
 
-            let audio = await self.recorder.finish()
+            let audio: DictationAudio
+            do {
+                audio = try await self.recorder.finish()
+            } catch {
+                guard activation == self.activationID, !Task.isCancelled else { return }
+                self.fail(with: error as? DictationError ?? .recordingFailed(error.localizedDescription))
+                return
+            }
             guard activation == self.activationID, !Task.isCancelled else { return }
 
             var transcript: DictationTranscript?
@@ -295,6 +305,19 @@ final class DictationController: ObservableObject {
             } else if let failure {
                 self.fail(with: failure)
             }
+        }
+    }
+
+    /// The input changed under a running recording and capture could not be
+    /// rebuilt (the headset disconnected, or it keeps switching format). What
+    /// was already said is still worth transcribing; otherwise say why it ended.
+    private func handleCaptureInterrupted(_ error: DictationError) {
+        guard phase == .recording else { return }
+        if recorder.elapsed >= AppConstants.dictationMinDuration {
+            showToast?("Microphone stopped — transcribing what was recorded", .info)
+            stopAndTranscribe()
+        } else {
+            fail(with: error)
         }
     }
 

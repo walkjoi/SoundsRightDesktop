@@ -199,6 +199,16 @@ enum AppConstants {
     /// Extra audio kept after the stop request, so the last syllable — released
     /// together with the hotkey — is not clipped.
     static let dictationStopTailDuration: TimeInterval = 0.25
+    /// How many times one recording rebuilds its audio engine after the input
+    /// hardware changes format. A Bluetooth headset does this once per
+    /// recording (A2DP → hands-free when its microphone opens); a device that
+    /// keeps flapping past this is reported as a failure instead of looping.
+    static let dictationMaxEngineRestarts = 3
+    /// A recording that ran at least this long without the microphone
+    /// delivering a single buffer is reported as dead input, not as "too
+    /// short". Generous because a Bluetooth headset can take most of a second
+    /// to bring its hands-free audio link up.
+    static let dictationNoAudioTimeout: TimeInterval = 1.5
     /// Peak amplitude below which a clip counts as silence. Whisper hallucinates
     /// fluent sentences out of room tone, so these never reach the model.
     static let dictationSilencePeakThreshold: Float = 0.012
