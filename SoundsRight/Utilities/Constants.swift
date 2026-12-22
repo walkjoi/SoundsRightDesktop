@@ -199,11 +199,11 @@ enum AppConstants {
     /// Extra audio kept after the stop request, so the last syllable — released
     /// together with the hotkey — is not clipped.
     static let dictationStopTailDuration: TimeInterval = 0.25
-    /// How many times one recording rebuilds its audio engine after the input
-    /// hardware changes format. A Bluetooth headset does this once per
-    /// recording (A2DP → hands-free when its microphone opens); a device that
-    /// keeps flapping past this is reported as a failure instead of looping.
-    static let dictationMaxEngineRestarts = 3
+    /// Length of one capture buffer. Short, because stopping the queue drops
+    /// whatever the buffer being filled holds at that moment.
+    static let dictationCaptureBufferDuration: TimeInterval = 0.05
+    /// Capture buffers in flight, so the device always has one free to fill.
+    static let dictationCaptureBufferCount = 4
     /// A recording that ran at least this long without the microphone
     /// delivering a single buffer is reported as dead input, not as "too
     /// short". Generous because a Bluetooth headset can take most of a second

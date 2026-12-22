@@ -1,4 +1,5 @@
 import Accelerate
+import AudioToolbox
 import AVFoundation
 import CoreAudio
 import Foundation
@@ -9,6 +10,15 @@ import os
 /// Nothing is written to disk. `DictationController` decides — per activation,
 /// from which shortcut fired — whether the returned samples are also saved as a
 /// WAV; the default path drops them as soon as the transcript is produced.
+///
+/// Capture runs through an input-only Audio Queue, deliberately not
+/// `AVAudioEngine`. On macOS the engine's input node runs on an aggregate of the
+/// default input *and* output devices, so it drives the output as well. With a
+/// Bluetooth headset both are the same device: opening its microphone moves it
+/// to the hands-free profile, the engine stops itself on the format change, and
+/// a restarted engine starts the output again — which pulls the headset back to
+/// A2DP and tears the hands-free link down. Not one buffer ever arrives. An
+/// input queue opens only the microphone, and converts to 16 kHz mono itself.
 @MainActor
 final class DictationRecorder {
 
@@ -24,34 +34,27 @@ final class DictationRecorder {
 
     // MARK: - Services
 
-    /// Built fresh by every `start()` and released by `teardown()` — see
-    /// `startEngine()`. Also rebuilt mid-recording when the input hardware
-    /// changes format — see `handleConfigurationChange(generation:)`.
-    private var engine: AVAudioEngine?
-    /// Watches `engine` for hardware format changes; lives and dies with it.
-    private var configurationObserver: NSObjectProtocol?
+    /// Built fresh by every `start()` and disposed by `teardown()`. A new queue
+    /// binds to whatever the default input is at that moment, so a microphone
+    /// connected — or picked in System Settings → Sound — after launch is used.
+    private var queue: AudioQueueRef?
     private let sink = SampleSink()
-    private var converter: AVAudioConverter?
+    /// Where the queue delivers filled buffers: a serial queue of our own rather
+    /// than the main actor, so a busy UI never holds capture up.
+    private let captureQueue = DispatchQueue(
+        label: "com.soundsright.desktop.dictation-capture",
+        qos: .userInitiated
+    )
     private var meterTask: Task<Void, Never>?
     /// When the current recording started, to tell a dead microphone apart
     /// from a tap that was simply too quick.
     private var startedAt: ContinuousClock.Instant?
-    /// Engine rebuilds so far in the current recording.
-    private var engineRestarts = 0
-    /// Bumped for every engine built, so a configuration-change notification
-    /// queued for an engine that has since been replaced is recognised as stale.
-    private var engineGeneration = 0
 
     /// Invoked on the main actor whenever the level or elapsed time changes, so
     /// the HUD can redraw without the recorder having to be an ObservableObject.
     var onMeterUpdate: (@MainActor (Float, TimeInterval) -> Void)?
     /// Fired when the max-duration ceiling stops an unattended recording.
     var onDurationLimitReached: (@MainActor () -> Void)?
-    /// Fired when capture stops mid-recording because the engine could not be
-    /// rebuilt after an input change (the headset disconnected, or it keeps
-    /// switching format). The recording stays open and keeps what it captured,
-    /// so `finish()` still returns it.
-    var onCaptureInterrupted: (@MainActor (DictationError) -> Void)?
 
     private let logger = Logger(subsystem: "com.soundsright.desktop", category: "DictationRecorder")
 
@@ -82,27 +85,68 @@ final class DictationRecorder {
     func start() throws {
         guard !isRecording else { return }
 
+        // Asked of CoreAudio directly: a Mac mini or Mac Studio has no built-in
+        // microphone, so with the headset off there is nothing to record from.
+        guard let device = Self.defaultInputDevice else {
+            throw DictationError.noAudioInput
+        }
+
         // Capacity is claimed here, on the main actor, rather than left to grow
-        // under the tap: reallocating means a malloc and a copy of everything
-        // captured so far, on a real-time thread that must not block.
+        // under the capture callback, where a reallocation would copy everything
+        // captured so far while holding the sink's lock.
         sink.reset(reservingSamples: Int(
             AppConstants.dictationSampleRate * AppConstants.dictationCaptureReserveDuration
         ))
-        engineRestarts = 0
 
-        try startEngine()
+        var format = Self.captureFormat
+        var newQueue: AudioQueueRef?
+        let callback = Self.makeInputCallback(
+            sink: sink,
+            limit: Int(AppConstants.dictationMaxDuration * AppConstants.dictationSampleRate)
+        )
+        var status = AudioQueueNewInputWithDispatchQueue(&newQueue, &format, 0, captureQueue, callback)
+        guard status == noErr, let newQueue else {
+            throw DictationError.recordingFailed("Could not open the microphone (error \(status)).")
+        }
 
+        // Several short buffers: one is always free for the device to fill while
+        // the others are handed over, and a short buffer bounds how much of the
+        // tail a stop can cut off.
+        let framesPerBuffer = UInt32(AppConstants.dictationSampleRate * AppConstants.dictationCaptureBufferDuration)
+        for _ in 0..<AppConstants.dictationCaptureBufferCount {
+            var buffer: AudioQueueBufferRef?
+            status = AudioQueueAllocateBuffer(newQueue, framesPerBuffer * format.mBytesPerFrame, &buffer)
+            guard status == noErr, let buffer else {
+                AudioQueueDispose(newQueue, true)
+                throw DictationError.recordingFailed("Could not allocate capture buffers (error \(status)).")
+            }
+            AudioQueueEnqueueBuffer(newQueue, buffer, 0, nil)
+        }
+
+        let opening = ContinuousClock.now
+        status = AudioQueueStart(newQueue, nil)
+        guard status == noErr else {
+            AudioQueueDispose(newQueue, true)
+            throw DictationError.recordingFailed("Could not start the microphone (error \(status)).")
+        }
+
+        queue = newQueue
         isRecording = true
         startedAt = .now
         startMetering()
+        logger.info("""
+        Dictation recording started: \(Self.transportName(of: device), privacy: .public) input \
+        at \(Self.nominalSampleRate(of: device), privacy: .public) Hz, \
+        opened in \(opening.duration(to: .now), privacy: .public)
+        """)
     }
 
     /// Stops capture and returns the clip. A short tail is captured first so the
     /// final syllable — released at the same moment as the hotkey — survives.
     ///
-    /// Throws `noAudioCaptured` when the engine ran long enough that silence
-    /// from the device itself is the only explanation for an empty clip; a
-    /// quicker stop falls through and is rejected downstream as too short.
+    /// Throws `noAudioCaptured` when capture ran long enough that a silent
+    /// device is the only explanation for an empty clip; a quicker stop falls
+    /// through and is rejected downstream as too short.
     func finish() async throws -> DictationAudio {
         guard isRecording else {
             return DictationAudio(samples: [], sampleRate: AppConstants.dictationSampleRate)
@@ -133,131 +177,6 @@ final class DictationRecorder {
         logger.info("Dictation recording cancelled")
     }
 
-    // MARK: - Engine
-
-    /// Builds an engine on the current default input, taps it into the sink and
-    /// starts it. Shared by `start()` and the mid-recording rebuild, so both go
-    /// through the same device checks.
-    private func startEngine() throws {
-        // Asked of CoreAudio directly: the engine's input format is not a
-        // reliable signal on its own, and a Mac mini or Mac Studio with nothing
-        // plugged in has no input device at all.
-        guard Self.hasDefaultInputDevice else {
-            throw DictationError.noAudioInput
-        }
-
-        // A fresh engine per recording: an AVAudioEngine's input node binds to
-        // the default input device the first time it is touched and keeps that
-        // binding, so a long-lived engine never sees a microphone connected —
-        // or picked in System Settings → Sound — after it was built.
-        let engine = AVAudioEngine()
-        let inputNode = engine.inputNode
-        let inputFormat = inputNode.inputFormat(forBus: 0)
-
-        // A zero sample rate means CoreAudio handed back a placeholder format:
-        // no usable input device, or the device disappeared mid-setup.
-        guard inputFormat.sampleRate > 0, inputFormat.channelCount > 0 else {
-            throw DictationError.noAudioInput
-        }
-
-        guard let targetFormat = AVAudioFormat(
-            commonFormat: .pcmFormatFloat32,
-            sampleRate: AppConstants.dictationSampleRate,
-            channels: 1,
-            interleaved: false
-        ) else {
-            throw DictationError.recordingFailed("Could not configure the 16 kHz capture format.")
-        }
-
-        guard let converter = AVAudioConverter(from: inputFormat, to: targetFormat) else {
-            throw DictationError.recordingFailed("Could not convert the microphone format to 16 kHz mono.")
-        }
-
-        let sink = self.sink
-        let maxSamples = Int(AppConstants.dictationMaxDuration * AppConstants.dictationSampleRate)
-
-        // The tap runs on a real-time audio thread: it must not hop actors or
-        // allocate unpredictably, so conversion writes straight into the
-        // lock-guarded sink and the main actor polls it from `startMetering`.
-        inputNode.installTap(onBus: 0, bufferSize: 4096, format: inputFormat) { buffer, _ in
-            guard let converted = Self.convert(buffer, using: converter, to: targetFormat) else { return }
-            sink.append(converted, limit: maxSamples)
-        }
-
-        // Registered before `start()`, because a Bluetooth headset changes
-        // format within milliseconds of its microphone opening. The handler is
-        // deferred to its own main-actor job rather than run inline, so it can
-        // never re-enter `startEngine()` while this call is still in progress.
-        engineGeneration += 1
-        let generation = engineGeneration
-        let observer = NotificationCenter.default.addObserver(
-            forName: .AVAudioEngineConfigurationChange,
-            object: engine,
-            queue: nil
-        ) { [weak self] _ in
-            Task { @MainActor in
-                self?.handleConfigurationChange(generation: generation)
-            }
-        }
-
-        engine.prepare()
-        do {
-            try engine.start()
-        } catch {
-            NotificationCenter.default.removeObserver(observer)
-            inputNode.removeTap(onBus: 0)
-            throw DictationError.recordingFailed(error.localizedDescription)
-        }
-
-        self.engine = engine
-        self.converter = converter
-        configurationObserver = observer
-        logger.info("""
-        Dictation capture started at \(inputFormat.sampleRate, privacy: .public) Hz, \
-        \(inputFormat.channelCount, privacy: .public) ch input
-        """)
-    }
-
-    /// An `AVAudioEngine` stops itself when its input hardware changes sample
-    /// rate or channel count, and never restarts on its own. A Bluetooth headset
-    /// does exactly that on every recording: opening its microphone switches it
-    /// from A2DP (44.1 kHz stereo) to the hands-free profile (16 kHz mono) about
-    /// 10 ms after `start()`. Left alone, the tap never fires and every clip
-    /// comes back empty, so the engine is rebuilt on the new format and the
-    /// samples captured so far are kept.
-    private func handleConfigurationChange(generation: Int) {
-        // A notification queued before a rebuild or teardown belongs to an
-        // engine that is already gone.
-        guard isRecording, engine != nil, generation == engineGeneration else { return }
-        stopEngine()
-
-        guard engineRestarts < AppConstants.dictationMaxEngineRestarts else {
-            logger.error("Audio input kept changing format — gave up after \(self.engineRestarts, privacy: .public) restarts")
-            onCaptureInterrupted?(.recordingFailed("The microphone kept changing format."))
-            return
-        }
-        engineRestarts += 1
-
-        do {
-            try startEngine()
-            logger.info("Audio input changed format — capture restarted (\(self.engineRestarts, privacy: .public))")
-        } catch {
-            logger.error("Capture could not restart after an input change: \(error.localizedDescription, privacy: .public)")
-            onCaptureInterrupted?(error as? DictationError ?? .recordingFailed(error.localizedDescription))
-        }
-    }
-
-    private func stopEngine() {
-        if let configurationObserver {
-            NotificationCenter.default.removeObserver(configurationObserver)
-            self.configurationObserver = nil
-        }
-        engine?.inputNode.removeTap(onBus: 0)
-        engine?.stop()
-        engine = nil
-        converter = nil
-    }
-
     // MARK: - Helpers
 
     private func teardown() {
@@ -266,11 +185,53 @@ final class DictationRecorder {
         meterTask?.cancel()
         meterTask = nil
         level = 0
-        stopEngine()
+
+        guard let queue else { return }
+        self.queue = nil
+        AudioQueueStop(queue, true)
+        // Callbacks already dispatched run against a stopped queue, where
+        // re-enqueueing fails harmlessly; draining them here means none can run
+        // against a disposed one.
+        captureQueue.sync {}
+        AudioQueueDispose(queue, true)
     }
 
-    /// Whether macOS currently has an input device to record from.
-    private static var hasDefaultInputDevice: Bool {
+    /// 16 kHz mono Float32, the format every transcriber here consumes. The
+    /// queue converts from whatever the device runs at.
+    private static var captureFormat: AudioStreamBasicDescription {
+        let bytesPerSample = UInt32(MemoryLayout<Float>.size)
+        return AudioStreamBasicDescription(
+            mSampleRate: AppConstants.dictationSampleRate,
+            mFormatID: kAudioFormatLinearPCM,
+            mFormatFlags: kAudioFormatFlagIsFloat | kAudioFormatFlagIsPacked,
+            mBytesPerPacket: bytesPerSample,
+            mFramesPerPacket: 1,
+            mBytesPerFrame: bytesPerSample,
+            mChannelsPerFrame: 1,
+            mBitsPerChannel: bytesPerSample * 8,
+            mReserved: 0
+        )
+    }
+
+    /// Built outside the main actor: the queue calls it on `captureQueue`.
+    private nonisolated static func makeInputCallback(
+        sink: SampleSink,
+        limit: Int
+    ) -> AudioQueueInputCallbackBlock {
+        return { queue, buffer, _, _, _ in
+            let frameCount = Int(buffer.pointee.mAudioDataByteSize) / MemoryLayout<Float>.size
+            if frameCount > 0 {
+                let samples = buffer.pointee.mAudioData.assumingMemoryBound(to: Float.self)
+                sink.append(UnsafeBufferPointer(start: samples, count: frameCount), limit: limit)
+            }
+            // Hand the buffer back for the device to fill again. Once the queue
+            // is stopped this fails harmlessly, which is what ends the cycle.
+            AudioQueueEnqueueBuffer(queue, buffer, 0, nil)
+        }
+    }
+
+    /// The input device macOS currently records from, if there is one.
+    private static var defaultInputDevice: AudioDeviceID? {
         var deviceID = AudioDeviceID(kAudioObjectUnknown)
         var size = UInt32(MemoryLayout<AudioDeviceID>.size)
         var address = AudioObjectPropertyAddress(
@@ -281,12 +242,51 @@ final class DictationRecorder {
         let status = AudioObjectGetPropertyData(
             AudioObjectID(kAudioObjectSystemObject), &address, 0, nil, &size, &deviceID
         )
-        return status == noErr && deviceID != kAudioObjectUnknown
+        guard status == noErr, deviceID != kAudioObjectUnknown else { return nil }
+        return deviceID
+    }
+
+    /// "Bluetooth", "USB", "BuiltIn"… — logged with every recording, because
+    /// capture problems are almost always specific to one kind of device.
+    private static func transportName(of device: AudioDeviceID) -> String {
+        var transport: UInt32 = 0
+        var size = UInt32(MemoryLayout<UInt32>.size)
+        var address = AudioObjectPropertyAddress(
+            mSelector: kAudioDevicePropertyTransportType,
+            mScope: kAudioObjectPropertyScopeGlobal,
+            mElement: kAudioObjectPropertyElementMain
+        )
+        guard AudioObjectGetPropertyData(device, &address, 0, nil, &size, &transport) == noErr else {
+            return "unknown"
+        }
+        switch transport {
+        case kAudioDeviceTransportTypeBluetooth, kAudioDeviceTransportTypeBluetoothLE: return "Bluetooth"
+        case kAudioDeviceTransportTypeUSB: return "USB"
+        case kAudioDeviceTransportTypeBuiltIn: return "BuiltIn"
+        case kAudioDeviceTransportTypeVirtual: return "Virtual"
+        case kAudioDeviceTransportTypeAggregate: return "Aggregate"
+        case kAudioDeviceTransportTypeContinuityCaptureWired,
+             kAudioDeviceTransportTypeContinuityCaptureWireless: return "Continuity"
+        default: return "other(\(transport))"
+        }
+    }
+
+    private static func nominalSampleRate(of device: AudioDeviceID) -> Double {
+        var rate: Float64 = 0
+        var size = UInt32(MemoryLayout<Float64>.size)
+        var address = AudioObjectPropertyAddress(
+            mSelector: kAudioDevicePropertyNominalSampleRate,
+            mScope: kAudioObjectPropertyScopeGlobal,
+            mElement: kAudioObjectPropertyElementMain
+        )
+        guard AudioObjectGetPropertyData(device, &address, 0, nil, &size, &rate) == noErr else { return 0 }
+        return rate
     }
 
     private func startMetering() {
         meterTask?.cancel()
         meterTask = Task { @MainActor [weak self] in
+            var reportedFirstAudio = false
             while !Task.isCancelled {
                 guard let self, self.isRecording else { return }
 
@@ -300,6 +300,13 @@ final class DictationRecorder {
                 let elapsed = self.elapsed
                 self.onMeterUpdate?(self.level, elapsed)
 
+                // A Bluetooth headset needs time to bring its hands-free link up;
+                // how long is worth knowing when speech goes missing at the start.
+                if !reportedFirstAudio, elapsed > 0, let startedAt = self.startedAt {
+                    reportedFirstAudio = true
+                    self.logger.info("First audio arrived after \(startedAt.duration(to: .now), privacy: .public)")
+                }
+
                 if elapsed >= AppConstants.dictationMaxDuration {
                     self.logger.info("Dictation hit the duration ceiling — stopping")
                     self.onDurationLimitReached?()
@@ -310,60 +317,30 @@ final class DictationRecorder {
             }
         }
     }
-
-    /// Resamples one tap buffer to 16 kHz mono. Returns nil for the buffers the
-    /// converter legitimately absorbs without producing output yet.
-    private nonisolated static func convert(
-        _ buffer: AVAudioPCMBuffer,
-        using converter: AVAudioConverter,
-        to format: AVAudioFormat
-    ) -> AVAudioPCMBuffer? {
-        let ratio = format.sampleRate / buffer.format.sampleRate
-        let capacity = AVAudioFrameCount(Double(buffer.frameLength) * ratio) + 1024
-        guard let output = AVAudioPCMBuffer(pcmFormat: format, frameCapacity: capacity) else { return nil }
-
-        var suppliedInput = false
-        var conversionError: NSError?
-        let status = converter.convert(to: output, error: &conversionError) { _, inputStatus in
-            // The converter pulls until it is told there is no more input; handing
-            // the same buffer over twice would duplicate audio.
-            if suppliedInput {
-                inputStatus.pointee = .noDataNow
-                return nil
-            }
-            suppliedInput = true
-            inputStatus.pointee = .haveData
-            return buffer
-        }
-
-        guard status != .error, output.frameLength > 0 else { return nil }
-        return output
-    }
 }
 
 // MARK: - Sample Sink
 
-/// Lock-guarded accumulator shared between the real-time audio tap and the main
-/// actor. `@unchecked Sendable` is deliberate: the audio thread cannot await, so
-/// an actor is the wrong tool and an explicit lock is the correct one.
+/// Lock-guarded accumulator shared between the capture callback and the main
+/// actor. `@unchecked Sendable` is deliberate: the callback has to hand its
+/// buffer back to the queue before returning, so it cannot await an actor, and
+/// an explicit lock is the correct tool.
 private final class SampleSink: @unchecked Sendable {
     private let lock = NSLock()
     private var samples: [Float] = []
     /// How much room `reset` claims up front, so a typical dictation never
-    /// reallocates while the tap is running.
+    /// reallocates while capture is running.
     private var reservedSamples = 0
-    /// Peak of the most recent tap buffer, for the level meter.
+    /// Peak of the most recent buffer, for the level meter.
     private var lastBufferPeak: Float = 0
 
-    func append(_ buffer: AVAudioPCMBuffer, limit: Int) {
-        guard let channel = buffer.floatChannelData?[0] else { return }
-        let frameCount = Int(buffer.frameLength)
-        guard frameCount > 0 else { return }
+    func append(_ buffer: UnsafeBufferPointer<Float>, limit: Int) {
+        guard let base = buffer.baseAddress, !buffer.isEmpty else { return }
 
-        // Vectorized: this is the real-time path, and the peak is computed for
-        // every buffer whether or not the meter reads it.
+        // Vectorized, and computed for every buffer whether or not the meter
+        // reads it, so it stays outside the lock.
         var peak: Float = 0
-        vDSP_maxmgv(channel, 1, &peak, vDSP_Length(frameCount))
+        vDSP_maxmgv(base, 1, &peak, vDSP_Length(buffer.count))
 
         lock.lock()
         defer { lock.unlock() }
@@ -371,7 +348,7 @@ private final class SampleSink: @unchecked Sendable {
         lastBufferPeak = peak
         guard samples.count < limit else { return }
         let room = limit - samples.count
-        samples.append(contentsOf: UnsafeBufferPointer(start: channel, count: min(frameCount, room)))
+        samples.append(contentsOf: UnsafeBufferPointer(start: base, count: min(buffer.count, room)))
     }
 
     func recentLevel() -> Float {

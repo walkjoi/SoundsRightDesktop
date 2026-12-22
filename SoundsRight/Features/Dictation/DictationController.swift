@@ -93,9 +93,6 @@ final class DictationController: ObservableObject {
             self.showToast?("Reached the \(Int(AppConstants.dictationMaxDuration / 60))-minute limit — transcribing", .info)
             self.stopAndTranscribe()
         }
-        recorder.onCaptureInterrupted = { [weak self] error in
-            self?.handleCaptureInterrupted(error)
-        }
 
         await manager.setModelStatusHandler { [weak self] status in
             self?.modelStatus = status
@@ -150,9 +147,10 @@ final class DictationController: ObservableObject {
 
         guard pressStartedRecording, let keyDownAt else { return }
 
-        let held = keyDownAt.duration(to: .now)
+        let held = keyDownAt.duration(to: Self.releaseInstant(after: keyDownAt))
         let heldSeconds = TimeInterval(held.components.seconds)
             + Double(held.components.attoseconds) / 1e18
+        logger.info("Shortcut released after \(String(format: "%.2f", heldSeconds), privacy: .public)s")
         guard heldSeconds >= AppConstants.dictationHoldThreshold else {
             // A quick tap leaves the recording latched (or about to latch);
             // the next press ends it.
@@ -172,6 +170,21 @@ final class DictationController: ObservableObject {
         case .idle, .transcribing:
             break
         }
+    }
+
+    /// When the shortcut was actually let go. The key-up is handled on the main
+    /// actor, which can still be busy opening the microphone at that moment (a
+    /// Bluetooth headset takes a few hundred milliseconds). Timed at handling, a
+    /// quick tap reads as a hold, and the latched recording it should have
+    /// started stops the instant it begins. The HID system records when a key
+    /// last went up, independent of when we got round to the event.
+    private static func releaseInstant(after keyDownAt: ContinuousClock.Instant) -> ContinuousClock.Instant {
+        let now = ContinuousClock.now
+        let sinceRelease = CGEventSource.secondsSinceLastEventType(.hidSystemState, eventType: .keyUp)
+        let release = now - .seconds(sinceRelease)
+        // A reading from before this press (or none at all) would make the hold
+        // negative; the handling time is the safe fallback.
+        return release >= keyDownAt ? release : now
     }
 
     /// Menu bar entry — always a plain toggle, since there is no key to hold.
@@ -305,19 +318,6 @@ final class DictationController: ObservableObject {
             } else if let failure {
                 self.fail(with: failure)
             }
-        }
-    }
-
-    /// The input changed under a running recording and capture could not be
-    /// rebuilt (the headset disconnected, or it keeps switching format). What
-    /// was already said is still worth transcribing; otherwise say why it ended.
-    private func handleCaptureInterrupted(_ error: DictationError) {
-        guard phase == .recording else { return }
-        if recorder.elapsed >= AppConstants.dictationMinDuration {
-            showToast?("Microphone stopped — transcribing what was recorded", .info)
-            stopAndTranscribe()
-        } else {
-            fail(with: error)
         }
     }
 
