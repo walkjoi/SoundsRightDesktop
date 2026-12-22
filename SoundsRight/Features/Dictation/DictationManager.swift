@@ -2,7 +2,7 @@ import Foundation
 import os
 
 /// Routes a captured clip to a transcription engine, mirroring the
-/// cache → Edge → AVSpeech shape of `TTSManager`.
+/// cache → Kokoro → AVSpeech shape of `TTSManager`.
 ///
 /// The chain exists because the preferred engine needs a 632 MB download before
 /// its first use. Rather than blocking the user behind that, a clip recorded

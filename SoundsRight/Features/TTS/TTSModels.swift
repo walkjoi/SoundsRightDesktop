@@ -1,7 +1,7 @@
 import Foundation
 
-/// One word's timing within synthesized audio, from Edge TTS WordBoundary
-/// metadata. Times are seconds from the start of the audio.
+/// One word's timing within synthesized audio, from the durations the voice
+/// model used. Times are seconds from the start of the audio.
 struct WordBoundary: Sendable, Equatable {
     let time: TimeInterval
     let duration: TimeInterval
@@ -20,7 +20,7 @@ struct SynthesizedAudio: Sendable {
 
 /// Compact binary container for the disk cache.
 ///
-/// Deliberately not `Codable`: the payload is an MP3 blob, and a text-based
+/// Deliberately not `Codable`: the payload is an AAC blob, and a text-based
 /// encoder (JSON included) base64s it — a third more bytes on disk plus a
 /// transform over every one of them, on the path whose whole purpose is to
 /// return instantly. Here the audio is copied verbatim and only the small

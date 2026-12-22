@@ -276,7 +276,8 @@ final class AppState: ObservableObject {
 
     // MARK: - Services
 
-    private let ttsManager = TTSManager()
+    private let ttsManager: TTSManager
+    let voiceModel: VoiceModelController
     private let translationService = TranslationService()
     let audioPlayer = AudioPlayer()
     let shortcutManager = ShortcutManager()
@@ -332,6 +333,9 @@ final class AppState: ObservableObject {
     // MARK: - Initialization
 
     init() {
+        let ttsManager = TTSManager()
+        self.ttsManager = ttsManager
+        voiceModel = VoiceModelController(ttsManager: ttsManager)
         logger.debug("AppState initialized")
     }
 
@@ -346,6 +350,12 @@ final class AppState: ObservableObject {
         isInitialized = true
 
         logger.info("Initializing app state")
+
+        // A voice saved by an earlier version no longer exists; left alone, the
+        // Settings picker would show nothing selected.
+        if TTSVoice(rawValue: ttsVoiceRaw) == nil {
+            ttsVoiceRaw = AppConstants.defaultVoice.rawValue
+        }
 
         // On the very first run the welcome window drives the Accessibility
         // grant — firing the system prompt here too would put two competing
@@ -470,6 +480,10 @@ final class AppState: ObservableObject {
             }
         }
         applyActivationTrigger()
+
+        // Not awaited: a first launch downloads the voice, and speech uses the
+        // macOS voice until it is there.
+        Task { await voiceModel.initialize() }
 
         // Teach the hotkeys and walk through the Accessibility grant *before*
         // the first hotkey press can fail.
@@ -748,11 +762,7 @@ final class AppState: ObservableObject {
             return
         }
 
-        if #available(macOS 15, *) {
-            startSentenceTranslation(requestID: requestID)
-        } else {
-            lookup = .failed("Translation requires macOS 15 (Sequoia) or later.")
-        }
+        startSentenceTranslation(requestID: requestID)
     }
 
     private func lookupWord(_ word: String, requestID: Int) async {
@@ -769,45 +779,34 @@ final class AppState: ObservableObject {
             return
         }
 
-        if #available(macOS 15, *) {
-            // Race the network lookup: the word's plain translation starts now,
-            // so a word the dictionary doesn't know isn't stuck waiting for the
-            // failed lookup before translation even begins. The richer
-            // dictionary result supersedes it in the UI when it lands.
-            startSentenceTranslation(requestID: requestID)
-        }
+        // The word's plain translation starts now, so a word the dictionary
+        // doesn't know still gets an answer. The richer dictionary result
+        // supersedes it in the UI when it lands.
+        startSentenceTranslation(requestID: requestID)
 
         do {
-            let result = try await translationService.lookupDictionaryEntry(for: word)
+            async let pronunciations = ttsManager.pronunciations(of: word)
+            let entry = try await translationService.lookupDictionaryEntry(for: word)
+            let result = DictionaryResult(
+                word: entry.word,
+                phonetics: await pronunciations,
+                meanings: entry.meanings
+            )
             guard requestID == currentRequestID else { return }
-            if #available(macOS 15, *) {
-                lookup = .dictionary(result, translatingDefinitions: true)
-                enqueueTranslationWork(.dictionaryDefinitions(
-                    PendingDictionaryResult(requestID: requestID, result: result)
-                ))
-                resizePanelToFitContent()
-            } else {
-                dictionaryCache.insert(result, for: cacheKey)
-                lookup = .dictionary(result, translatingDefinitions: false)
-                recentLookupStore.record(text: currentText, summary: result.meanings.first?.definition)
-                resizePanelToFitContent()
-            }
+            lookup = .dictionary(result, translatingDefinitions: true)
+            enqueueTranslationWork(.dictionaryDefinitions(
+                PendingDictionaryResult(requestID: requestID, result: result)
+            ))
+            resizePanelToFitContent()
             logger.info("Dictionary lookup succeeded")
         } catch {
-            guard requestID == currentRequestID else { return }
-            logger.error("Dictionary lookup failed: \(error.localizedDescription)")
-            if #available(macOS 15, *) {
-                // The racing sentence translation is already covering this word.
-            } else {
-                lookup = .failed(error.localizedDescription)
-                resizePanelToFitContent()
-            }
+            // The racing translation is already covering this word.
+            logger.info("No dictionary entry: \(error.localizedDescription)")
         }
     }
 
     /// Serves the translation from cache when possible, otherwise routes it to
     /// the shared translation session.
-    @available(macOS 15, *)
     private func startSentenceTranslation(requestID: Int) {
         if let cached = translationCache.value(for: currentText) {
             lookup = .translated(cached)
@@ -986,7 +985,7 @@ final class AppState: ObservableObject {
             logger.info("Fallback TTS playback started")
 
         case .failed(let error):
-            ttsState = .error(Self.friendlyTTSMessage(for: error), subject)
+            ttsState = .error(error.localizedDescription, subject)
             logger.error("TTS synthesis failed: \(error.localizedDescription)")
         }
     }
@@ -1085,21 +1084,6 @@ final class AppState: ObservableObject {
 
         if spokenWordIndex != newIndex {
             spokenWordIndex = newIndex
-        }
-    }
-
-    /// Maps transport-level TTS failures to language a user can act on.
-    private static func friendlyTTSMessage(for error: Error) -> String {
-        switch error {
-        case EdgeTTSService.EdgeTTSError.connectionFailed:
-            return "Couldn't reach the voice service — check your internet connection"
-        case EdgeTTSService.EdgeTTSError.synthesisTimedOut:
-            return "The voice service took too long to respond"
-        case EdgeTTSService.EdgeTTSError.noAudioReceived,
-             EdgeTTSService.EdgeTTSError.unexpectedMessage:
-            return "The voice service returned no audio"
-        default:
-            return error.localizedDescription
         }
     }
 

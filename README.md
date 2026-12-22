@@ -4,8 +4,8 @@ A macOS menu bar app that reads selected text aloud with Chinese translation, an
 
 Select any text in any app, press the shortcut, and SoundsRight will:
 
-- Pronounce it in American English using high-quality TTS (Edge TTS, with macOS system voice as fallback)
-- Translate it to Simplified Chinese (macOS 15+) — full sentences via Apple Translation, single words via dictionary lookup with translated definitions
+- Pronounce it in American English with a natural voice that runs on your Mac, choosing the right form of words like *record* from the sentence
+- Translate it to Simplified Chinese — full sentences via Apple Translation, single words with American IPA and translated definitions from the macOS dictionary
 - Let you save results to Collections for later review
 
 Or press the dictation shortcut and speak — in Mandarin, English, or both in the same sentence — and the text appears wherever your cursor is.
@@ -62,7 +62,7 @@ Then, on first launch (required on every Mac):
 2. Select text anywhere and press `⌘⌥X` (translation) or `⌘⌥Z` (sound only).
 3. Press `` ⌃` `` and speak to try dictation — macOS will ask for **Microphone**
    access the first time.
-4. On macOS 15+, accept the one-time translation language model download when offered.
+4. Accept the one-time translation language model download when offered.
 
 **Updating later** on that device:
 
@@ -117,21 +117,17 @@ Then press **Cmd+R** in Xcode to build and run.
 
 ## Requirements
 
-- macOS 13 (Ventura) or later
-- Translation requires macOS 15 (Sequoia)
+- macOS 15 (Sequoia) or later
 - Accessibility permission (the app will prompt on first launch)
 - Microphone permission for dictation
-- Internet connection for high-quality TTS and dictionary lookups (offline, playback falls back to the macOS system voice), and once for the Whisper model download
-- About 700 MB of disk for the Whisper model, stored outside the app bundle
+- Internet connection once, to download the voice (about 170 MB) and the Whisper model; until the voice is ready, the macOS system voice reads aloud
+- Disk, outside the app bundle: about 700 MB for the Whisper model, and 400–800 MB for the voice including what macOS compiles from it. Settings → Playback → Storage shows the voice's size and removes it
 
 ## Privacy
 
-**Lookups.** When you press a lookup hotkey, the selected text is sent to Microsoft's
-Edge TTS endpoint (`api.msedgeservices.com`) for speech synthesis, and single words
-are also sent to the free `api.dictionaryapi.dev` dictionary API. Nothing is sent
-unless you trigger the shortcut. Sentence translation uses Apple's on-device
-Translation framework. The app briefly copies your selection through the clipboard
-and restores the previous clipboard contents afterwards.
+**Lookups.** The text you select never leaves your Mac. Speech, pronunciation, dictionary
+and translation all run locally. The app briefly copies your selection through the
+clipboard and restores the previous clipboard contents afterwards.
 
 **Dictation.** Your voice never leaves the machine. Transcription runs locally, either
 through the bundled Whisper model or macOS's built-in recognizer; the only network

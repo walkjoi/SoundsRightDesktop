@@ -7,7 +7,7 @@ import PackageDescription
 let package = Package(
     name: "SoundsRight",
     platforms: [
-        .macOS(.v13)
+        .macOS("15.0")
     ],
     products: [
         .executable(name: "SoundsRight", targets: ["SoundsRight"])
@@ -19,7 +19,10 @@ let package = Package(
         .package(path: "Vendor/KeyboardShortcuts"),
         // Pure-Swift Core ML runtime for Whisper — no C++ toolchain, CMake or
         // Metal compiler, so it builds with plain `swift build`.
-        .package(url: "https://github.com/argmaxinc/WhisperKit.git", from: "0.18.0")
+        .package(url: "https://github.com/argmaxinc/WhisperKit.git", from: "0.18.0"),
+        // Kokoro on Core ML, for the voice helper only. Exact: the installed
+        // model's layout is tied to it (VoiceModelStore.installedMarkerName).
+        .package(url: "https://github.com/FluidInference/FluidAudio.git", exact: "0.18.8")
     ],
     targets: [
         .executableTarget(
@@ -34,6 +37,17 @@ let package = Package(
                 "SoundsRight.entitlements",
                 "Resources"
             ],
+            swiftSettings: [
+                .enableExperimentalFeature("StrictConcurrency")
+            ]
+        ),
+        // The Kokoro process; build-app.sh puts it next to the app's binary.
+        .executableTarget(
+            name: "SoundsRightVoice",
+            dependencies: [
+                .product(name: "FluidAudio", package: "FluidAudio")
+            ],
+            path: "SoundsRightVoice",
             swiftSettings: [
                 .enableExperimentalFeature("StrictConcurrency")
             ]

@@ -1,39 +1,16 @@
 import Foundation
 
+/// The Kokoro voices on offer. Both are American English.
 enum TTSVoice: String, CaseIterable, Identifiable {
-    case avaNeural = "en-US-AvaNeural"
-    case emmaMultilingualNeural = "en-US-EmmaMultilingualNeural"
+    case bella = "af_bella"
+    case michael = "am_michael"
 
     var id: String { rawValue }
 
     var displayName: String {
         switch self {
-        case .avaNeural:
-            return "Ava"
-        case .emmaMultilingualNeural:
-            return "Emma"
-        }
-    }
-
-    /// True for voices that auto-detect the input language instead of always
-    /// speaking en-US. The Edge readaloud endpoint rejects the `<lang>` SSML
-    /// element that would pin the language, so detection cannot be overridden.
-    var isMultilingual: Bool {
-        switch self {
-        case .avaNeural:
-            return false
-        case .emmaMultilingualNeural:
-            return true
-        }
-    }
-
-    /// Shown under the voice picker in Settings.
-    var pronunciationNote: String {
-        switch self {
-        case .avaNeural:
-            return "American English only — single words always get the American pronunciation."
-        case .emmaMultilingualNeural:
-            return "Multilingual — guesses the language from the text, so an isolated word (e.g. “lap”) may be read as another language."
+        case .bella: return "Bella"
+        case .michael: return "Michael"
         }
     }
 }
@@ -48,11 +25,6 @@ enum PlaybackRate: Double, CaseIterable, Comparable, Identifiable {
     static let defaultOptions: [PlaybackRate] = [.slow, .moderate, .normal, .fast, .faster]
 
     var id: Double { rawValue }
-
-    var ssmlRate: String {
-        let percentage = Int(((rawValue - 1.0) * 100).rounded())
-        return percentage >= 0 ? "+\(percentage)%" : "\(percentage)%"
-    }
 
     var displayLabel: String {
         switch self {
@@ -140,23 +112,48 @@ enum ActivationSource {
 }
 
 enum AppConstants {
-    static let dictionaryAPIBaseURL = "https://api.dictionaryapi.dev/api/v2/entries/en/"
-    /// The host Edge 155+ Read Aloud synthesizes through. The legacy
-    /// `speech.platform.bing.com/.../readaloud/edge/v1` host answers the
-    /// WebSocket upgrade with 403 since October 2026 (rany2/edge-tts#490);
-    /// this one still accepts the v1 `Sec-MS-GEC` token.
-    static let edgeTTSEndpoint = "wss://api.msedgeservices.com/tts/cognitiveservices/websocket/v1"
-    /// Idle timeout between WebSocket frames during Edge TTS synthesis.
-    static let edgeTTSIdleTimeout: TimeInterval = 10
-    /// Hard ceiling on a whole Edge TTS synthesis, even if the server keeps trickling frames.
-    static let edgeTTSSynthesisDeadline: TimeInterval = 30
+    // MARK: - Voice
+
+    /// The helper executable, next to the app's own in `Contents/MacOS`.
+    static let voiceHelperName = "SoundsRightVoice"
+    static let voiceModelDirectory = applicationSupport.appendingPathComponent("Voice", isDirectory: true)
+    /// What macOS keeps for the helper outside the app's folder. Removed with
+    /// the voice, since nothing else would ever clean it up.
+    static let voiceHelperSystemCaches: [URL] = {
+        let library = FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent("Library")
+        return ["Caches", "HTTPStorages"].map {
+            library.appendingPathComponent($0).appendingPathComponent(voiceHelperName, isDirectory: true)
+        }
+    }()
+    /// How long the helper stays loaded after the last lookup. Long enough to
+    /// cover reading an article; a restart costs about a quarter of a second.
+    static let voiceIdleTimeout: TimeInterval = 300
+    /// Past this the macOS voice speaks instead.
+    static let voiceSynthesisTimeout: TimeInterval = 10
+    static let voicePreparationTimeout: TimeInterval = 120
+    static let voicePhonemeTimeout: TimeInterval = 3
+    /// How much longer a silent helper gets before it is ended.
+    static let voiceStuckTimeout: TimeInterval = 60
+    /// Covers a slow download.
+    static let voiceInstallTimeout: TimeInterval = 3600
+
+    private static let applicationSupport = FileManager.default.homeDirectoryForCurrentUser
+        .appendingPathComponent("Library/Application Support/SoundsRight", isDirectory: true)
+
+    // MARK: - Dictionary
+
+    static let dictionarySensesPerPartOfSpeech = 2
+    static let dictionaryMaxMeanings = 6
+
+    // MARK: - Lookups
+
     static let maxInputLength = 1000
     /// How long to wait for the synthesized Cmd+C to land on the pasteboard.
     static let pasteboardCopyTimeoutNanoseconds: UInt64 = 500_000_000
     static let audioCacheMaxEntries = 20
-    /// Size cap for the on-disk audio cache (Application Support/SoundsRight/AudioCache).
+    /// Size cap for the on-disk audio cache (Application Support/SoundsRight/SpeechCache).
     static let audioCacheDiskMaxBytes = 50 * 1024 * 1024
-    static let defaultVoice = TTSVoice.avaNeural
+    static let defaultVoice = TTSVoice.bella
     /// Entry cap for the in-memory translation and dictionary result caches.
     static let lookupCacheMaxEntries = 200
     /// How many automatic history entries to keep (menu bar → Recent).

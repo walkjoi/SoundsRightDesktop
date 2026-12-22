@@ -40,6 +40,8 @@ rm -rf "$APP"
 mkdir -p "$APP/Contents/MacOS" "$APP/Contents/Resources"
 
 cp "$ROOT/.build/$CONFIG/SoundsRight" "$APP/Contents/MacOS/SoundsRight"
+# The Kokoro process, started by the app from next to its own binary.
+cp "$ROOT/.build/$CONFIG/SoundsRightVoice" "$APP/Contents/MacOS/SoundsRightVoice"
 
 # Substitute the Xcode build-setting variables Info.plist expects.
 sed -e 's/\$(EXECUTABLE_NAME)/SoundsRight/g' \
@@ -87,13 +89,16 @@ fi
 # Prefer the stable self-signed identity (create it once with
 # Scripts/setup-signing.sh): TCC pins the Accessibility grant to the signer,
 # so identity-signed rebuilds keep the grant while ad-hoc ones lose it.
-# (No --deep: nested bundles are resource-only and need no signing of their own.)
+# (No --deep: nested bundles are resource-only, and the helper is signed by name.)
 SIGN_IDENTITY="-"
 if security find-identity -v -p codesigning 2>/dev/null | grep -q "SoundsRight Dev"; then
     SIGN_IDENTITY="SoundsRight Dev"
 elif security find-identity -v -p codesigning 2>/dev/null | grep -q "Apple Development"; then
     SIGN_IDENTITY="Apple Development"
 fi
+# Inner code first: signing the app seals the helper's signature.
+codesign --force --sign "$SIGN_IDENTITY" --identifier com.soundsright.desktop.voice \
+    "$APP/Contents/MacOS/SoundsRightVoice"
 codesign --force --sign "$SIGN_IDENTITY" "$APP"
 
 echo "Built: $APP (signed: $SIGN_IDENTITY)"

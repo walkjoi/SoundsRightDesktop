@@ -67,7 +67,7 @@ struct DictationSettingsTab: View {
                     .pickerStyle(.segmented)
                     .controlSize(.small)
                     .frame(width: 210)
-                    .onChange(of: engineRaw) { _ in
+                    .onChange(of: engineRaw) {
                         controller.applyEngineChange()
                     }
                 }
@@ -86,7 +86,7 @@ struct DictationSettingsTab: View {
                         .pickerStyle(.menu)
                         .controlSize(.small)
                         .frame(width: 180)
-                        .onChange(of: modelRaw) { _ in
+                        .onChange(of: modelRaw) {
                             controller.applyModelChange()
                         }
                     }

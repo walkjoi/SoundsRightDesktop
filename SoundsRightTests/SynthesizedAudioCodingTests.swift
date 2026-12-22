@@ -26,7 +26,7 @@ final class SynthesizedAudioCodingTests: XCTestCase {
         XCTAssertEqual(decoded?.wordBoundaries, audio.wordBoundaries)
     }
 
-    /// Edge sends no metadata for some voices, and the fallback path produces
+    /// The voice reports no timings when words cannot be matched, and the fallback path produces
     /// none at all; an entry with no timings still has to cache.
     func testRoundTripsWithoutBoundaries() {
         let audio = SynthesizedAudio(data: Data([1, 2, 3]), wordBoundaries: [])

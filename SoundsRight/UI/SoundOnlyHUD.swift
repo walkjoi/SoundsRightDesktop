@@ -62,7 +62,7 @@ struct SoundOnlyHUD: View {
             .help("Change speed")
 
             if appState.isUsingFallbackVoice {
-                OfflineVoiceBadge()
+                SystemVoiceBadge()
             }
 
             Divider()

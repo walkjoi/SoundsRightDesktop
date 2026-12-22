@@ -113,7 +113,7 @@ struct GeneralSettingsTab: View {
                     .pickerStyle(.segmented)
                     .controlSize(.small)
                     .frame(width: 210)
-                    .onChange(of: activationTriggerRaw) { _ in
+                    .onChange(of: activationTriggerRaw) {
                         appState.applyActivationTrigger()
                     }
                 }
@@ -144,7 +144,7 @@ struct GeneralSettingsTab: View {
                         .labelsHidden()
                         .toggleStyle(.switch)
                         .controlSize(.small)
-                        .onChange(of: launchAtLogin) { newValue in
+                        .onChange(of: launchAtLogin) { _, newValue in
                             applyLaunchAtLogin(newValue)
                         }
                 }
@@ -230,10 +230,6 @@ struct PlaybackSettingsTab: View {
     /// mid-update logs "Publishing changes from within view updates is not allowed".
     /// Same UserDefaults key, so AppState.ttsVoice still reads the value live.
     @AppStorage("ttsVoice") private var ttsVoiceRaw: String = AppConstants.defaultVoice.rawValue
-
-    private var selectedVoice: TTSVoice {
-        TTSVoice(rawValue: ttsVoiceRaw) ?? AppConstants.defaultVoice
-    }
 
     private let defaultColumns = [
         GridItem(.adaptive(minimum: 88, maximum: 120), spacing: 8, alignment: .leading)
@@ -328,18 +324,6 @@ struct PlaybackSettingsTab: View {
                     .frame(width: 160)
                 }
 
-                HStack(alignment: .firstTextBaseline, spacing: 6) {
-                    Image(systemName: selectedVoice.isMultilingual ? "exclamationmark.triangle.fill" : "info.circle")
-                        .font(.system(size: 10, weight: .semibold))
-                        .foregroundStyle(selectedVoice.isMultilingual ? AnyShapeStyle(.orange) : AnyShapeStyle(.tertiary))
-                    Text(selectedVoice.pronunciationNote)
-                        .font(.system(size: 11))
-                        .foregroundStyle(.secondary)
-                        .fixedSize(horizontal: false, vertical: true)
-                }
-                .padding(.horizontal, 10)
-                .padding(.bottom, 8)
-
                 SettingsRow(label: "Preview voice") {
                     Button {
                         appState.previewVoice()
@@ -356,6 +340,8 @@ struct PlaybackSettingsTab: View {
                     .disabled(appState.ttsState.isPlayingOrLoading)
                 }
             }
+
+            SpeechStorageSection(voiceModel: appState.voiceModel)
         }
         .padding(.top, 8)
     }
@@ -390,6 +376,80 @@ struct PlaybackSettingsTab: View {
 
     private func canDisable(_ rate: PlaybackRate) -> Bool {
         appState.isPlaybackRateEnabled(rate) && !isOnlyEnabledRate(rate)
+    }
+}
+
+/// The disk space speech takes, and the ways to get it back.
+private struct SpeechStorageSection: View {
+    @ObservedObject var voiceModel: VoiceModelController
+
+    var body: some View {
+        SettingsSection(title: "Storage") {
+            SettingsRow(label: "Voice (runs on this Mac)") {
+                HStack(spacing: 10) {
+                    voiceStatus
+                }
+            }
+
+            SettingsRow(label: "Saved speech") {
+                HStack(spacing: 10) {
+                    size(voiceModel.cachedAudioBytes)
+                    action("Show in Finder") { voiceModel.revealCachedAudio() }
+                        .disabled((voiceModel.cachedAudioBytes ?? 0) == 0)
+                    action("Clear") { await voiceModel.clearCachedAudio() }
+                        .disabled((voiceModel.cachedAudioBytes ?? 0) == 0)
+                }
+            }
+
+            Text("Saved speech makes repeat lookups instant and is trimmed on its own. Without the voice, the built-in macOS voice reads aloud.")
+                .font(.system(size: 11))
+                .foregroundStyle(.secondary)
+                .fixedSize(horizontal: false, vertical: true)
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .padding(.horizontal, 10)
+                .padding(.bottom, 8)
+        }
+        .task { await voiceModel.refreshSizes() }
+    }
+
+    @ViewBuilder
+    private var voiceStatus: some View {
+        switch voiceModel.status {
+        case .notInstalled:
+            action("Download (about 170 MB)") { await voiceModel.install() }
+        case .installing:
+            ProgressView().controlSize(.small).scaleEffect(0.7)
+            Text("Downloading…")
+                .font(.system(size: 11))
+                .foregroundStyle(.secondary)
+            action("Cancel") { await voiceModel.remove() }
+        case .ready:
+            size(voiceModel.modelBytes)
+            action("Show in Finder") { voiceModel.revealVoice() }
+            action("Remove") { await voiceModel.remove() }
+        case .removing:
+            ProgressView().controlSize(.small).scaleEffect(0.7)
+        case .failed(let message):
+            Text("Couldn't finish")
+                .font(.system(size: 11))
+                .foregroundStyle(.secondary)
+                .help(message)
+            action("Retry") { await voiceModel.install() }
+        }
+    }
+
+    private func size(_ bytes: Int?) -> some View {
+        Text(bytes.map { ByteCountFormatter.string(fromByteCount: Int64($0), countStyle: .file) } ?? "…")
+            .font(.system(size: 11))
+            .foregroundStyle(.secondary)
+            .monospacedDigit()
+    }
+
+    private func action(_ title: String, perform: @escaping @MainActor () async -> Void) -> some View {
+        Button(title) { Task { await perform() } }
+            .buttonStyle(.plain)
+            .font(.system(size: 11, weight: .semibold))
+            .foregroundStyle(Color.accentColor)
     }
 }
 

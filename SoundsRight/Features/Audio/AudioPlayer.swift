@@ -34,7 +34,7 @@ final class AudioPlayer: NSObject, AVAudioPlayerDelegate {
 
         lastAudioData = data
 
-        player = try AVAudioPlayer(data: data, fileTypeHint: AVFileType.mp3.rawValue)
+        player = try AVAudioPlayer(data: data, fileTypeHint: AVFileType.caf.rawValue)
         guard let player = player else {
             throw AudioPlayerError.playerInitializationFailed
         }

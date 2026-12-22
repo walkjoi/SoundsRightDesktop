@@ -2,7 +2,7 @@ import Foundation
 import os
 
 actor TTSManager {
-    private let edgeTTS = EdgeTTSService()
+    private let kokoro = KokoroTTSService()
     private let fallbackTTS = FallbackTTSService()
     private let cache = AudioCache()
     private let logger = Logger(subsystem: "com.soundsright.desktop", category: "TTSManager")
@@ -37,20 +37,20 @@ actor TTSManager {
         }
 
         do {
-            let audio = try await edgeTTS.synthesize(text: text, voice: voice, rate: rate)
+            let audio = try await kokoro.synthesize(text: text, voice: voice, rate: rate)
 
             await cache.set(cacheKey, audio)
-            logger.info("Edge TTS synthesis succeeded")
+            logger.info("Kokoro synthesis succeeded")
             return .audio(audio)
         } catch {
             // A superseded or cancelled request must not start fallback speech
-            // it can no longer manage. Nor is it worth a warning: Edge stops a
-            // cancelled request on purpose.
+            // it can no longer manage. Nor is it worth a warning: a cancelled
+            // request ends this way on purpose.
             guard !Task.isCancelled, synthesisID == synthesisGeneration else {
                 return .failed(error)
             }
 
-            logger.warning("Edge TTS synthesis failed: \(error.localizedDescription, privacy: .public)")
+            logger.warning("Kokoro synthesis failed: \(error.localizedDescription, privacy: .public)")
 
             guard let utteranceGeneration = await fallbackTTS.startSpeaking(text: text, rate: rate) else {
                 logger.error("Fallback TTS could not start")
@@ -69,7 +69,7 @@ actor TTSManager {
         }
     }
 
-    /// Stops any in-progress fallback speech (cached/Edge audio is stopped via AudioPlayer).
+    /// Stops any in-progress fallback speech (synthesized audio is stopped via AudioPlayer).
     func stopPlayback() async {
         await fallbackTTS.stop()
     }
@@ -90,5 +90,57 @@ actor TTSManager {
     func shutdown() async {
         logger.info("Shutting down TTS manager")
         await fallbackTTS.stop()
+        await kokoro.shutdown()
+    }
+
+    // MARK: - Pronunciation
+
+    /// How `word` is pronounced in American English, ready to display. Empty
+    /// while the voice isn't installed: its lexicon is the source, so that what
+    /// is shown is what is spoken.
+    func pronunciations(of word: String) async -> [String] {
+        if let both = HeteronymResolver.pronunciations(of: word) { return both }
+        guard let phonemes = try? await kokoro.phonemes(for: word) else { return [] }
+        return [IPAFormatter.display(phonemes)]
+    }
+
+    // MARK: - Storage
+
+    var isVoiceInstalled: Bool {
+        get async { await kokoro.isInstalled }
+    }
+
+    func installVoice() async throws {
+        try await kokoro.install()
+    }
+
+    var voicePreparationKey: String {
+        get async { await kokoro.preparationKey }
+    }
+
+    func prepareVoice() async throws {
+        try await kokoro.prepare()
+    }
+
+    func removeVoice() async throws {
+        try await kokoro.uninstall()
+    }
+
+    func clearAudioCache() async {
+        await cache.clear()
+    }
+
+    /// Deletes the audio saved by the online voice earlier versions used. No
+    /// current voice can match those entries, so they are only dead weight.
+    func removeLegacyAudioCache() {
+        guard let folder = AudioCache.legacyDiskDirectory(),
+              FileManager.default.fileExists(atPath: folder.path)
+        else { return }
+        do {
+            try FileManager.default.removeItem(at: folder)
+            logger.info("Removed the previous voice's audio cache")
+        } catch {
+            logger.error("Could not remove the old audio cache: \(error.localizedDescription, privacy: .public)")
+        }
     }
 }

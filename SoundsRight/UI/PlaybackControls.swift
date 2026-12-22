@@ -68,7 +68,7 @@ struct PlaybackControls: View {
             .help("Change speed")
 
             if appState.isUsingFallbackVoice {
-                OfflineVoiceBadge()
+                SystemVoiceBadge()
             }
 
             Spacer(minLength: 0)
@@ -136,15 +136,15 @@ struct PlaybackControls: View {
 
 /// Explains the audible quality drop when the AVSpeech fallback is speaking
 /// (and why loop/replay are unavailable — fallback speech has no audio data).
-struct OfflineVoiceBadge: View {
+struct SystemVoiceBadge: View {
     var body: some View {
-        Text("Offline voice")
+        Text("macOS voice")
             .font(.system(size: 9, weight: .semibold))
             .foregroundStyle(.orange)
             .padding(.horizontal, 6)
             .padding(.vertical, 2)
             .background(Color.orange.opacity(0.12), in: Capsule())
-            .help("The online voice couldn't be reached — using the built-in macOS voice. Loop and replay are unavailable.")
+            .help("SoundsRight's own voice isn't available, so this is the built-in macOS voice. Loop and replay are unavailable.")
     }
 }
 

@@ -3,7 +3,7 @@ name: SoundsRight
 options:
   bundleIdPrefix: com.soundsright
   deploymentTarget:
-    macOS: "13.0"
+    macOS: "15.0"
   createIntermediateGroups: true
 
 packages:
@@ -13,12 +13,16 @@ packages:
   WhisperKit:
     url: https://github.com/argmaxinc/WhisperKit.git
     from: "0.18.0"
+  # Exact: the installed voice model's layout is tied to it.
+  FluidAudio:
+    url: https://github.com/FluidInference/FluidAudio.git
+    exactVersion: 0.18.8
 
 targets:
   SoundsRight:
     type: application
     platform: macOS
-    deploymentTarget: "13.0"
+    deploymentTarget: "15.0"
 
     sources:
       - path: SoundsRight
@@ -38,23 +42,49 @@ targets:
       - package: KeyboardShortcuts
       - package: WhisperKit
         product: WhisperKit
+      - target: SoundsRightVoice
+        link: false
+        embed: true
+        copy:
+          destination: executables
 
     settings:
       SWIFT_VERSION: "5.9"
       SWIFT_STRICT_CONCURRENCY: complete
       ASSETCATALOG_COMPILER_APPICON_NAME: AppIcon
       PRODUCT_BUNDLE_IDENTIFIER: com.soundsright.desktop
-      MACOSX_DEPLOYMENT_TARGET: "13.0"
+      MACOSX_DEPLOYMENT_TARGET: "15.0"
       CODE_SIGN_IDENTITY: "Apple Development"
       CODE_SIGN_STYLE: Automatic
       DEVELOPMENT_TEAM: ""
       SDKROOT: macosx
       SUPPORTED_PLATFORMS: "macosx"
 
+  # The process that runs the Kokoro voice (see KokoroTTSService).
+  SoundsRightVoice:
+    type: tool
+    platform: macOS
+    deploymentTarget: "15.0"
+
+    sources:
+      - path: SoundsRightVoice
+
+    dependencies:
+      - package: FluidAudio
+
+    settings:
+      SWIFT_VERSION: "5.9"
+      SWIFT_STRICT_CONCURRENCY: complete
+      PRODUCT_BUNDLE_IDENTIFIER: com.soundsright.desktop.voice
+      MACOSX_DEPLOYMENT_TARGET: "15.0"
+      CODE_SIGN_IDENTITY: "Apple Development"
+      CODE_SIGN_STYLE: Automatic
+      DEVELOPMENT_TEAM: ""
+
   SoundsRightTests:
     type: bundle.unit-test
     platform: macOS
-    deploymentTarget: "13.0"
+    deploymentTarget: "15.0"
 
     sources:
       - path: SoundsRightTests
@@ -66,7 +96,7 @@ targets:
       SWIFT_VERSION: "5.9"
       SWIFT_STRICT_CONCURRENCY: complete
       PRODUCT_BUNDLE_IDENTIFIER: com.soundsright.desktop.tests
-      MACOSX_DEPLOYMENT_TARGET: "13.0"
+      MACOSX_DEPLOYMENT_TARGET: "15.0"
       CODE_SIGN_IDENTITY: ""
       CODE_SIGNING_REQUIRED: NO
       CODE_SIGNING_ALLOWED: NO

@@ -27,13 +27,13 @@ struct CollectionWindowView: View {
                 selectedID = store.items.first?.id
             }
         }
-        .onChange(of: store.items, perform: { newItems in
+        .onChange(of: store.items) { _, newItems in
             if let id = selectedID, !newItems.contains(where: { $0.id == id }) {
                 selectedID = newItems.first?.id
             } else if selectedID == nil {
                 selectedID = newItems.first?.id
             }
-        })
+        }
     }
 
     private var browser: some View {

@@ -53,7 +53,7 @@ struct TranslationView: View {
     }
 
     /// The source text with the currently spoken word emphasized. Words are
-    /// mapped positionally: the nth Edge word boundary highlights the nth
+    /// mapped positionally: the nth word boundary highlights the nth
     /// whitespace-separated token; a mismatch simply drops the highlight.
     private var highlightedSourceText: AttributedString {
         let text = appState.currentText
@@ -138,13 +138,8 @@ struct TranslationView: View {
 // MARK: - Apple Translation
 
 private extension View {
-    @ViewBuilder
     func appleTranslationTask(appState: AppState) -> some View {
-        if #available(macOS 15, *) {
-            self.modifier(TranslationSessionModifier(appState: appState))
-        } else {
-            self
-        }
+        modifier(TranslationSessionModifier(appState: appState))
     }
 }
 
@@ -154,7 +149,6 @@ private extension View {
 /// (and its loaded language models) survives across lookups instead of being
 /// rebuilt on every activation. If the loop is ever torn down, the next
 /// trigger re-arms it by invalidating the configuration.
-@available(macOS 15.0, *)
 private struct TranslationSessionModifier: ViewModifier {
     @ObservedObject var appState: AppState
     @State private var config: TranslationSession.Configuration?

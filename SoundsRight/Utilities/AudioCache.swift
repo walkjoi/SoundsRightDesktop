@@ -180,6 +180,15 @@ actor AudioCache {
     }
 
     static func defaultDiskDirectory() -> URL? {
+        applicationSupportFolder(named: "SpeechCache")
+    }
+
+    /// Where versions that used an online voice kept their audio.
+    static func legacyDiskDirectory() -> URL? {
+        applicationSupportFolder(named: "AudioCache")
+    }
+
+    private static func applicationSupportFolder(named name: String) -> URL? {
         guard let base = try? FileManager.default.url(
             for: .applicationSupportDirectory,
             in: .userDomainMask,
@@ -190,6 +199,6 @@ actor AudioCache {
         }
         return base
             .appendingPathComponent("SoundsRight", isDirectory: true)
-            .appendingPathComponent("AudioCache", isDirectory: true)
+            .appendingPathComponent(name, isDirectory: true)
     }
 }
